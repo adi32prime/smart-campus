@@ -118,6 +118,13 @@ public class BookingService {
                             "You already have a request for this resource and slot");
                 }
 
+                int identityId = getActiveIdentityId(conn, userId);
+                if (identityId < 1) {
+                    conn.rollback();
+                    return rejected(result,
+                            "Active user identity was not found; booking was not created.");
+                }
+
                 int confirmed = 0;
                 String countSql =
                         "SELECT COUNT(*) FROM bookings " +
@@ -138,17 +145,18 @@ public class BookingService {
                 int bookingId;
                 String insertSql =
                         "INSERT INTO bookings " +
-                        "(UserId, ResourceId, SlotId, BookingDate, Purpose, Status, Priority) " +
-                        "VALUES (?,?,?,?,?,?,?)";
+                        "(UserId, IdentityId, ResourceId, SlotId, BookingDate, Purpose, Status, Priority) " +
+                        "VALUES (?,?,?,?,?,?,?,?)";
                 try (PreparedStatement ps = conn.prepareStatement(
                         insertSql, Statement.RETURN_GENERATED_KEYS)) {
                     ps.setInt(1, userId);
-                    ps.setInt(2, resourceId);
-                    ps.setInt(3, slotId);
-                    ps.setString(4, date);
-                    ps.setString(5, purpose);
-                    ps.setString(6, status);
-                    ps.setInt(7, priority);
+                    ps.setInt(2, identityId);
+                    ps.setInt(3, resourceId);
+                    ps.setInt(4, slotId);
+                    ps.setString(5, date);
+                    ps.setString(6, purpose);
+                    ps.setString(7, status);
+                    ps.setInt(8, priority);
                     ps.executeUpdate();
 
                     try (ResultSet rs = ps.getGeneratedKeys()) {
@@ -224,6 +232,20 @@ public class BookingService {
         return result;
     }
 
+    private static int getActiveIdentityId(Connection conn, int userId) throws SQLException {
+        String sql = "SELECT IdentityId FROM users WHERE UserId = ? AND Status = 'Active'";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, userId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    int identityId = rs.getInt("IdentityId");
+                    return rs.wasNull() ? -1 : identityId;
+                }
+            }
+        }
+        return -1;
+    }
+
     private static boolean userHasActiveBooking(
             Connection conn, int userId, int resourceId, int slotId, String date
     ) throws SQLException {
@@ -296,39 +318,138 @@ public class BookingService {
     ) {
         Map<String, Object> out = new HashMap<>();
         out.put("promoted", false);
+
+        final int resourceId;
+        final int slotId;
         try {
-            int resourceId = Db.findResourceIdByNode(labId);
+            resourceId = Db.findResourceIdByNode(labId);
             if (resourceId < 0) {
                 out.put("message", "Unknown labId: " + labId);
                 return out;
             }
-            int slotId = Db.findSlotId(startTime, endTime);
+            slotId = Db.findSlotId(startTime, endTime);
             if (slotId < 0) {
                 out.put("message", "No matching slot");
                 return out;
             }
-
-            int next = Db.pickNextWaiter(resourceId, slotId, date);
-            if (next < 0) {
-                out.put("message", "No waitlist entries");
-                return out;
-            }
-
-            int winnerUserId = Db.getBookingUserId(next);
-            Db.promoteBooking(next);
-            Db.insertNotification(winnerUserId, next,
-                    "Good news! Your waitlisted booking #" + next + " is now confirmed.");
-            Db.insertAudit(winnerUserId, "PROMOTE_WAITLIST", "BOOKING", next, "Confirmed");
-
-            out.put("promoted", true);
-            out.put("bookingId", next);
-            out.put("winnerUserId", winnerUserId);
-            out.put("message", "Promoted booking #" + next);
-            return out;
-
         } catch (SQLException e) {
             out.put("message", "DB error: " + e.getMessage());
             return out;
+        }
+
+        for (int attempt = 1; attempt <= MAX_BOOKING_ATTEMPTS; attempt++) {
+            try {
+                Promotion promotion = promoteNextWaiterAttempt(resourceId, slotId, date);
+                if (promotion.bookingId < 0) {
+                    out.put("message", "No waitlist entries");
+                    return out;
+                }
+
+                // The promotion is committed. Notification/audit failures must not
+                // reverse the successful response or invite a duplicate promotion.
+                safeNotification(promotion.userId, promotion.bookingId,
+                        "Good news! Your waitlisted booking #" + promotion.bookingId
+                                + " is now confirmed.");
+                safeAudit(promotion.userId, "PROMOTE_WAITLIST",
+                        promotion.bookingId, "Confirmed");
+
+                out.put("promoted", true);
+                out.put("bookingId", promotion.bookingId);
+                out.put("winnerUserId", promotion.userId);
+                out.put("message", "Promoted booking #" + promotion.bookingId);
+                return out;
+            } catch (SQLException e) {
+                if (!isRetryableConcurrencyError(e) || attempt == MAX_BOOKING_ATTEMPTS) {
+                    out.put("message", isRetryableConcurrencyError(e)
+                            ? "Database is busy; promotion can be retried."
+                            : "DB error: " + e.getMessage());
+                    return out;
+                }
+                try {
+                    Thread.sleep(75L * attempt);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    out.put("message", "Promotion retry was interrupted.");
+                    return out;
+                }
+            }
+        }
+
+        out.put("message", "Unable to promote waitlist entry; please retry.");
+        return out;
+    }
+
+    private static Promotion promoteNextWaiterAttempt(
+            int resourceId, int slotId, String date
+    ) throws SQLException {
+        try (Connection conn = Db.get()) {
+            conn.setAutoCommit(false);
+            try {
+                // Use the same lock order as booking creation: resource row first.
+                String resourceLock =
+                        "SELECT ResourceId FROM resources WHERE ResourceId = ? FOR UPDATE";
+                try (PreparedStatement ps = conn.prepareStatement(resourceLock)) {
+                    ps.setInt(1, resourceId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            throw new SQLException("Resource no longer exists: " + resourceId);
+                        }
+                    }
+                }
+
+                int bookingId = -1;
+                int userId = -1;
+                String waiterSql =
+                        "SELECT BookingId, UserId FROM bookings " +
+                        "WHERE ResourceId = ? AND SlotId = ? AND BookingDate = ? " +
+                        "AND Status = 'Waitlisted' " +
+                        "ORDER BY Priority ASC, BookingId ASC LIMIT 1 FOR UPDATE";
+                try (PreparedStatement ps = conn.prepareStatement(waiterSql)) {
+                    ps.setInt(1, resourceId);
+                    ps.setInt(2, slotId);
+                    ps.setString(3, date);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            bookingId = rs.getInt("BookingId");
+                            userId = rs.getInt("UserId");
+                        }
+                    }
+                }
+
+                if (bookingId < 0) {
+                    conn.commit();
+                    return new Promotion(-1, -1);
+                }
+
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE bookings SET Status = 'Confirmed', WaitlistPosition = NULL " +
+                        "WHERE BookingId = ? AND Status = 'Waitlisted'")) {
+                    ps.setInt(1, bookingId);
+                    if (ps.executeUpdate() != 1) {
+                        throw new SQLException("Waitlist entry changed before promotion");
+                    }
+                }
+
+                conn.commit();
+                return new Promotion(bookingId, userId);
+            } catch (SQLException e) {
+                try {
+                    conn.rollback();
+                } catch (SQLException rollbackError) {
+                    e.addSuppressed(rollbackError);
+                }
+                throw e;
+            }
+        }
+    }
+
+    private static final class Promotion {
+        final int bookingId;
+        final int userId;
+
+        Promotion(int bookingId, int userId) {
+            this.bookingId = bookingId;
+            this.userId = userId;
         }
     }
 }
