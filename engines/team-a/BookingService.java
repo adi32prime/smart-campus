@@ -3,7 +3,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -189,12 +191,9 @@ public class BookingService {
                         }
                     }
 
-                    try (PreparedStatement ps = conn.prepareStatement(
-                            "UPDATE bookings SET WaitlistPosition = ? WHERE BookingId = ?")) {
-                        ps.setInt(1, position);
-                        ps.setInt(2, bookingId);
-                        ps.executeUpdate();
-                    }
+                    // Re-number the entire queue so a newly arrived higher-priority
+                    // request also moves existing lower-priority entries down.
+                    recalculateWaitlistPositions(conn, resourceId, slotId, date);
                 }
 
                 conn.commit();
@@ -230,6 +229,36 @@ public class BookingService {
         }
 
         return result;
+    }
+
+    private static void recalculateWaitlistPositions(
+            Connection conn, int resourceId, int slotId, String date
+    ) throws SQLException {
+        List<Integer> bookingIds = new ArrayList<>();
+        String selectSql =
+                "SELECT BookingId FROM bookings " +
+                "WHERE ResourceId = ? AND SlotId = ? AND BookingDate = ? " +
+                "AND Status = 'Waitlisted' ORDER BY Priority ASC, BookingId ASC";
+        try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            ps.setInt(1, resourceId);
+            ps.setInt(2, slotId);
+            ps.setString(3, date);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    bookingIds.add(rs.getInt("BookingId"));
+                }
+            }
+        }
+
+        String updateSql = "UPDATE bookings SET WaitlistPosition = ? WHERE BookingId = ?";
+        try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+            for (int i = 0; i < bookingIds.size(); i++) {
+                ps.setInt(1, i + 1);
+                ps.setInt(2, bookingIds.get(i));
+                ps.addBatch();
+            }
+            ps.executeBatch();
+        }
     }
 
     private static int getActiveIdentityId(Connection conn, int userId) throws SQLException {
@@ -430,6 +459,7 @@ public class BookingService {
                     }
                 }
 
+                recalculateWaitlistPositions(conn, resourceId, slotId, date);
                 conn.commit();
                 return new Promotion(bookingId, userId);
             } catch (SQLException e) {
