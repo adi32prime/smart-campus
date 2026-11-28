@@ -370,7 +370,7 @@ public class BookingService {
             try {
                 Promotion promotion = promoteNextWaiterAttempt(resourceId, slotId, date);
                 if (promotion.bookingId < 0) {
-                    out.put("message", "No waitlist entries");
+                    out.put("message", promotion.message);
                     return out;
                 }
 
@@ -426,6 +426,26 @@ public class BookingService {
                     }
                 }
 
+                // A new booking may have arrived after cancellation committed but
+                // before this promotion request acquired the resource lock. Never
+                // promote a waiter if that slot has already been filled again.
+                String occupiedSql =
+                        "SELECT COUNT(*) FROM bookings " +
+                        "WHERE ResourceId = ? AND SlotId = ? AND BookingDate = ? " +
+                        "AND Status IN ('Pending', 'Confirmed')";
+                try (PreparedStatement ps = conn.prepareStatement(occupiedSql)) {
+                    ps.setInt(1, resourceId);
+                    ps.setInt(2, slotId);
+                    ps.setString(3, date);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next() && rs.getInt(1) > 0) {
+                            conn.commit();
+                            return new Promotion(-1, -1,
+                                    "Slot is already occupied; no waitlist promotion needed.");
+                        }
+                    }
+                }
+
                 int bookingId = -1;
                 int userId = -1;
                 String waiterSql =
@@ -447,7 +467,7 @@ public class BookingService {
 
                 if (bookingId < 0) {
                     conn.commit();
-                    return new Promotion(-1, -1);
+                    return new Promotion(-1, -1, "No waitlist entries");
                 }
 
                 try (PreparedStatement ps = conn.prepareStatement(
@@ -461,7 +481,7 @@ public class BookingService {
 
                 recalculateWaitlistPositions(conn, resourceId, slotId, date);
                 conn.commit();
-                return new Promotion(bookingId, userId);
+                return new Promotion(bookingId, userId, "Promoted booking #" + bookingId);
             } catch (SQLException e) {
                 try {
                     conn.rollback();
@@ -476,10 +496,12 @@ public class BookingService {
     private static final class Promotion {
         final int bookingId;
         final int userId;
+        final String message;
 
-        Promotion(int bookingId, int userId) {
+        Promotion(int bookingId, int userId, String message) {
             this.bookingId = bookingId;
             this.userId = userId;
+            this.message = message;
         }
     }
 }
