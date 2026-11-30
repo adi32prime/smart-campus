@@ -34,6 +34,37 @@ public class Db {
 
 
 public static Connection get() throws SQLException {
+    String mode = System.getenv("DB_CONNECTION_MODE");
+    if (mode == null || mode.trim().isEmpty()) {
+        // Backward-compatible production default: retain the existing Aiven SSL path.
+        mode = "aiven";
+    }
+    mode = mode.trim();
+
+    String url = requiredEnv("DB_URL");
+    String user = requiredEnv("DB_USER");
+    String password = requiredEnv("DB_PASSWORD");
+
+    if ("local".equalsIgnoreCase(mode)) {
+        // Local testing is deliberately restricted to the isolated test database.
+        // This prevents an accidental local-mode connection to Aiven or the old
+        // local smartcampus database.
+        if (!url.matches("(?i)^jdbc:mysql://(?:localhost|127\\.0\\.0\\.1)(?::\\d+)?/smartcampus_test(?:\\?.*)?$")) {
+            throw new SQLException(
+                "Local mode only permits localhost/127.0.0.1 database smartcampus_test"
+            );
+        }
+    } else if ("aiven".equalsIgnoreCase(mode)) {
+        configureAivenTrustStore();
+    } else {
+        throw new SQLException("Unsupported DB_CONNECTION_MODE: " + mode
+                + ". Use 'aiven' or 'local'.");
+    }
+
+    return DriverManager.getConnection(url, user, password);
+}
+
+private static void configureAivenTrustStore() throws SQLException {
     String encodedPath = requiredEnv("DB_TRUSTSTORE_BASE64_PATH");
     String trustStorePassword = requiredEnv("DB_TRUSTSTORE_PASSWORD");
 
@@ -41,29 +72,17 @@ public static Connection get() throws SQLException {
         String encoded = Files.readString(Path.of(encodedPath)).trim();
         byte[] trustStoreBytes = Base64.getDecoder().decode(encoded);
 
-        Path trustStoreFile = Files.createTempFile(
-            "aiven-truststore-", ".p12"
-        );
-
+        Path trustStoreFile = Files.createTempFile("aiven-truststore-", ".p12");
         Files.write(trustStoreFile, trustStoreBytes);
         trustStoreFile.toFile().deleteOnExit();
 
-        System.setProperty(
-            "javax.net.ssl.trustStore",
-            trustStoreFile.toAbsolutePath().toString()
-        );
+        System.setProperty("javax.net.ssl.trustStore",
+                trustStoreFile.toAbsolutePath().toString());
         System.setProperty("javax.net.ssl.trustStoreType", "PKCS12");
         System.setProperty("javax.net.ssl.trustStorePassword", trustStorePassword);
-
     } catch (IOException | IllegalArgumentException e) {
         throw new SQLException("Unable to configure Aiven truststore", e);
     }
-
-    String url = requiredEnv("DB_URL");
-    String user = requiredEnv("DB_USER");
-    String password = requiredEnv("DB_PASSWORD");
-
-    return DriverManager.getConnection(url, user, password);
 }
 
 
